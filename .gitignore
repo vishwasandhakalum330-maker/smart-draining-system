@@ -1,0 +1,5 @@
+# Private device credentials - never publish
+esp32/DrainageController/secrets.h
+# Local/system files
+.DS_Store
+Thumbs.db

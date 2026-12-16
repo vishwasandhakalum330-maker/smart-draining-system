@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f172a">
+  <title>DrainageGuard | Monitoring Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="loginView" class="login-wrap">
+    <section class="login-card">
+      <div class="brand-mark">DG</div>
+      <p class="eyebrow">UNDERGROUND DRAINAGE SYSTEM</p>
+      <h1>DrainageGuard</h1>
+      <p class="muted">Sign in to monitor sensors and manage cleaning operations.</p>
+      <form id="loginForm">
+        <label for="email">Email address</label>
+        <input id="email" type="email" autocomplete="username" required placeholder="operator@example.com">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required placeholder="Password">
+        <button class="primary full" type="submit">Sign in</button>
+        <p id="loginError" class="error" role="alert"></p>
+      </form>
+      <p class="fine-print">Authorized operator access only.</p>
+    </section>
+  </div>
+
+  <main id="dashboardView" class="app hidden">
+    <header class="topbar">
+      <div class="brand-lockup">
+        <div class="brand-mark small">DG</div>
+        <div><strong>DrainageGuard</strong><span>Underground drainage monitoring</span></div>
+      </div>
+      <div class="header-actions">
+        <span id="connectionBadge" class="pill neutral"><i></i>Checking device</span>
+        <button id="signOutButton" class="ghost">Sign out</button>
+      </div>
+    </header>
+
+    <section class="page-heading">
+      <div>
+        <p class="eyebrow">LIVE SYSTEM OVERVIEW</p>
+        <h1>Monitoring dashboard</h1>
+        <p class="muted">Sensor readings, cleaning mechanism status and operator alerts.</p>
+      </div>
+      <div class="updated-box"><span>Last device update</span><strong id="lastUpdated">Waiting for data…</strong></div>
+    </section>
+
+    <section id="manualAlert" class="alert-banner hidden" role="alert">
+      <div class="alert-icon">!</div>
+      <div class="alert-copy">
+        <strong>MANUAL CLEANING REQUIRED</strong>
+        <p id="manualAlertMessage">Automatic cleaning was unsuccessful. Inspect and clean the drain manually.</p>
+        <small id="manualAlertAttempts">Automatic attempts: 2</small>
+      </div>
+      <button id="ackAlertButton" class="danger-outline">Acknowledge after manual inspection</button>
+    </section>
+
+    <section class="section-head">
+      <div><p class="eyebrow">SENSOR INPUTS</p><h2>Live readings</h2></div>
+    </section>
+    <section class="sensor-grid">
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon blue">↧</span><span id="lowerBadge" class="pill neutral">Waiting</span></div>
+        <p class="metric-label">Lower float</p><strong id="lowerValue" class="metric-value">—</strong><p class="metric-sub">Lower water level</p>
+      </article>
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon amber">↟</span><span id="upperBadge" class="pill neutral">Waiting</span></div>
+        <p class="metric-label">Upper float</p><strong id="upperValue" class="metric-value">—</strong><p class="metric-sub">High-water level</p>
+      </article>
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon cyan">☂</span><span id="rainBadge" class="pill neutral">Waiting</span></div>
+        <p class="metric-label">Rain detection</p><strong id="rainValue" class="metric-value">—</strong><p class="metric-sub">Rainfall status</p>
+      </article>
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon violet">≈</span><span class="pill neutral">Monitoring only</span></div>
+        <p class="metric-label">Current flow rate</p><strong id="flowValue" class="metric-value">— <em>L/min</em></strong><p class="metric-sub">Live water flow</p>
+      </article>
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon green">◉</span><span class="pill neutral">Accumulated</span></div>
+        <p class="metric-label">Total water</p><strong id="totalValue" class="metric-value">— <em>L</em></strong><p class="metric-sub">Since the last device restart</p>
+      </article>
+      <article class="metric-card">
+        <div class="metric-top"><span class="metric-icon slate">⌁</span><span id="blockageBadge" class="pill neutral">Monitoring</span></div>
+        <p class="metric-label">Blockage condition</p><strong id="blockageValue" class="metric-value compact">Not detected</strong><p class="metric-sub">Both floats active continuously for 5 seconds</p>
+      </article>
+    </section>
+
+    <section class="two-column">
+      <article class="panel">
+        <div class="panel-heading"><div><p class="eyebrow">ACTUATORS</p><h2>Motor status</h2></div><span id="autoBadge" class="pill neutral">Automatic OFF</span></div>
+        <div class="actuator-row"><div><strong>Cleaning arm</strong><span>Servo mechanism</span></div><strong id="servoStatus" class="status-text">Standby</strong></div>
+        <div class="actuator-row"><div><strong>Rotating brush</strong><span>Motor mechanism</span></div><strong id="motorStatus" class="status-text">Stopped</strong></div>
+        <div class="actuator-row"><div><strong>Cleaning sequence</strong><span>Two attempts maximum</span></div><strong id="cleaningStatus" class="status-text">Idle</strong></div>
+        <div class="actuator-row"><div><strong>Attempt count</strong><span>Current blockage event</span></div><strong id="attemptCount" class="status-text">0 / 2</strong></div>
+      </article>
+
+      <article class="panel controls-panel">
+        <div class="panel-heading"><div><p class="eyebrow">OPERATOR CONTROLS</p><h2>Manual controls</h2></div><span class="section-note">Device must be online</span></div>
+        <div class="control-grid">
+          <button id="servoTestButton" class="control-button"><span>↔</span><strong>Test servo</strong><small>Move arm and return home</small></button>
+          <button id="brushTestButton" class="control-button"><span>⟳</span><strong>Test brush</strong><small>Run BO motor briefly</small></button>
+          <button id="cleanNowButton" class="control-button primary-soft"><span>⚙</span><strong>Run cleaning cycle</strong><small>Manual one-cycle request</small></button>
+        </div>
+        <div class="auto-control"><div><strong>Automatic cleaning</strong><span>Starts cleaning when both float switches remain active.</span></div><button id="autoToggle" class="toggle-button" aria-pressed="false"><span></span><b>OFF</b></button></div>
+        <p id="commandMessage" class="command-message" aria-live="polite">Commands will appear here.</p>
+      </article>
+    </section>
+
+    <section class="panel event-panel">
+      <div class="panel-heading"><div><p class="eyebrow">SYSTEM EVENTS</p><h2>Latest status</h2></div></div>
+      <div id="eventList" class="event-list"><p class="muted">Waiting for system data…</p></div>
+    </section>
+
+    <footer class="footer"><span>DrainageGuard monitoring dashboard</span><span>Drainage system status and alerts</span></footer>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
