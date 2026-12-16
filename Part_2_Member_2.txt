@@ -1,0 +1,258 @@
+const char *cleaningStateName() {
+  switch (cleaningState) {
+    case CLEAN_IDLE: return "IDLE";
+    case CLEAN_SERVO_TO_WORK: return "SERVO_MOVING_TO_CLEAN";
+    case CLEAN_MOTOR_RUNNING: return "BO_MOTOR_RUNNING";
+    case CLEAN_SERVO_HOME: return "SERVO_RETURNING_HOME";
+    case CLEAN_VERIFY_WAIT: return "VERIFYING_WATER_LEVEL";
+    case CLEAN_COOLDOWN: return "COOLDOWN";
+    case SERVO_TEST_TO_WORK: return "SERVO_TEST";
+    case SERVO_TEST_HOME: return "SERVO_RETURNING_HOME";
+    case BRUSH_TEST_RUNNING: return "BRUSH_TEST";
+  }
+  return "UNKNOWN";
+}
+
+void publishTelemetry() {
+  DynamicJsonDocument doc(1536);
+  doc["lowerFloatActive"] = lowerWaterLevel;
+  doc["upperFloatActive"] = upperWaterLevel;
+  doc["rainDetected"] = rainDetected;
+  doc["flowRateLpm"] = flowRateLpm;
+  doc["totalWaterLitres"] = totalWaterLitres;
+  doc["totalPulses"] = totalPulses;
+  doc["automaticMode"] = automaticMode;
+  doc["blockageDetected"] = blockageDetected;
+  doc["manualCleaningRequired"] = manualCleaningRequired;
+  doc["cleaningStatus"] = cleaningStatus;
+  doc["cleaningState"] = cleaningStateName();
+  doc["cleaningAttempts"] = cleaningAttempts;
+  doc["servoAngle"] = servoAngleCommanded;
+  doc["servoStatus"] = (cleaningState == CLEAN_IDLE || cleaningState == CLEAN_COOLDOWN) ? "Standby" : "Moving / commanded";
+  doc["boMotorRunning"] = boMotorRunning;
+  JsonObject stamp = doc.createNestedObject("lastUpdated");
+  stamp[".sv"] = "timestamp";
+
+  String body;
+  serializeJson(doc, body);
+  firebasePut(String(DEVICE_PATH) + "/telemetry", body);
+}
+
+void publishManualAlert() {
+  DynamicJsonDocument doc(768);
+  doc["required"] = true;
+  doc["message"] = "Automatic cleaning failed after two attempts. Manual cleaning and inspection are required.";
+  doc["attempts"] = cleaningAttempts;
+  doc["status"] = "PENDING";
+  JsonObject stamp = doc.createNestedObject("createdAt");
+  stamp[".sv"] = "timestamp";
+  String body;
+  serializeJson(doc, body);
+  firebasePut(String(DEVICE_PATH) + "/alerts/manualCleaningRequired", body);
+}
+
+void clearManualAlert() {
+  DynamicJsonDocument doc(256);
+  doc["required"] = false;
+  doc["message"] = "Manual cleaning alert acknowledged after upper float returned to normal.";
+  doc["attempts"] = cleaningAttempts;
+  doc["status"] = "RESOLVED";
+  JsonObject stamp = doc.createNestedObject("resolvedAt");
+  stamp[".sv"] = "timestamp";
+  String body;
+  serializeJson(doc, body);
+  firebasePut(String(DEVICE_PATH) + "/alerts/manualCleaningRequired", body);
+}
+
+void updateCommandStatus(const String &status, const String &message) {
+  if (activeCommandId.isEmpty()) return;
+  DynamicJsonDocument doc(384);
+  doc["status"] = status;
+  doc["message"] = message;
+  JsonObject stamp = doc.createNestedObject("updatedAt");
+  stamp[".sv"] = "timestamp";
+  String body;
+  serializeJson(doc, body);
+  firebasePatch(String(DEVICE_PATH) + "/commands/latest", body);
+}
+
+void finishActiveCommand(const String &status, const String &message) {
+  updateCommandStatus(status, message);
+  activeCommandId = "";
+}
+
+bool mechanismBusy() {
+  return cleaningState != CLEAN_IDLE && cleaningState != CLEAN_COOLDOWN;
+}
+
+void startNextCleaningAttempt();
+
+void startAutomaticCleaning() {
+  if (manualCleaningRequired || mechanismBusy()) return;
+  cleaningAttempts = 0;
+  currentCycleIsAutomatic = true;
+  startNextCleaningAttempt();
+}
+
+void startNextCleaningAttempt() {
+  if (cleaningAttempts >= MAX_AUTO_ATTEMPTS) return;
+  cleaningAttempts++;
+  cleaningStatus = "CLEANING_ATTEMPT_" + String(cleaningAttempts);
+  Serial.printf("Starting automatic cleaning attempt %u of %u\n", cleaningAttempts, MAX_AUTO_ATTEMPTS);
+  stopBOMotor();
+  setServoAngle(SERVO_CLEAN_ANGLE);
+  cleaningState = CLEAN_SERVO_TO_WORK;
+  cleaningStateStartedMs = millis();
+}
+
+void startManualCleaning() {
+  if (mechanismBusy() || manualCleaningRequired) {
+    finishActiveCommand("REJECTED", "Cleaner is busy or manual cleaning is required.");
+    return;
+  }
+  currentCycleIsAutomatic = false;
+  cleaningAttempts = 1;
+  cleaningStatus = "MANUAL_CLEANING";
+  stopBOMotor();
+  setServoAngle(SERVO_CLEAN_ANGLE);
+  cleaningState = CLEAN_SERVO_TO_WORK;
+  cleaningStateStartedMs = millis();
+}
+
+void startServoTest() {
+  if (mechanismBusy()) {
+    finishActiveCommand("REJECTED", "Cleaner is busy.");
+    return;
+  }
+  stopBOMotor();
+  cleaningStatus = "SERVO_TEST";
+  setServoAngle(SERVO_CLEAN_ANGLE);
+  cleaningState = SERVO_TEST_TO_WORK;
+  cleaningStateStartedMs = millis();
+}
+
+void startBrushTest() {
+  if (mechanismBusy()) {
+    finishActiveCommand("REJECTED", "Cleaner is busy.");
+    return;
+  }
+  cleaningStatus = "BRUSH_TEST";
+  startBOMotor();
+  cleaningState = BRUSH_TEST_RUNNING;
+  cleaningStateStartedMs = millis();
+}
+
+void stopAllCleaning() {
+  stopBOMotor();
+  automaticMode = false;
+  preferences.putBool("autoMode", false);
+  blockageLatched = true;
+  
+
+  setServoAngle(SERVO_HOME_ANGLE);
+  cleaningState = CLEAN_IDLE;
+  cleaningStatus = manualCleaningRequired ? "MANUAL_CLEANING_REQUIRED" : "STOPPED";
+  currentCycleIsAutomatic = false;
+  blockageTimerStarted = false;
+}
+
+void updateCleaningStateMachine() {
+  const unsigned long now = millis();
+
+  switch (cleaningState) {
+    case CLEAN_IDLE:
+      break;
+
+    case CLEAN_SERVO_TO_WORK:
+      if (now - cleaningStateStartedMs >= SERVO_MOVE_MS) {
+        startBOMotor();
+        cleaningStatus = "BO_MOTOR_RUNNING";
+        cleaningState = CLEAN_MOTOR_RUNNING;
+        cleaningStateStartedMs = now;
+      }
+      break;
+
+    case CLEAN_MOTOR_RUNNING:
+      if (now - cleaningStateStartedMs >= MOTOR_RUN_MS) {
+        stopBOMotor();
+        setServoAngle(SERVO_HOME_ANGLE);
+        cleaningStatus = "SERVO_RETURNING_HOME";
+        cleaningState = CLEAN_SERVO_HOME;
+        cleaningStateStartedMs = now;
+      }
+      break;
+
+    case CLEAN_SERVO_HOME:
+      if (now - cleaningStateStartedMs >= SERVO_MOVE_MS) {
+        if (currentCycleIsAutomatic) {
+          cleaningStatus = "WAITING_TO_VERIFY";
+          cleaningState = CLEAN_VERIFY_WAIT;
+          cleaningStateStartedMs = now;
+        } else {
+          cleaningStatus = "CLEANING_COMPLETED";
+          cleaningState = CLEAN_COOLDOWN;
+          cleaningStateStartedMs = now;
+          finishActiveCommand("COMPLETED", "Manual cleaning cycle completed.");
+        }
+      }
+      break;
+
+    case CLEAN_VERIFY_WAIT:
+      if (now - cleaningStateStartedMs >= VERIFY_SETTLE_MS) {
+        readSensors();
+
+        if (!upperWaterLevel) {
+          cleaningStatus = "CLEANING_SUCCESSFUL";
+          blockageDetected = false;
+          Serial.println("Cleaning verification successful: upper float is normal.");
+          cleaningState = CLEAN_COOLDOWN;
+          cleaningStateStartedMs = now;
+        } else if (cleaningAttempts < MAX_AUTO_ATTEMPTS) {
+          Serial.println("Upper float still active. Retrying once.");
+          startNextCleaningAttempt();
+        } else {
+          stopBOMotor();
+          setServoAngle(SERVO_HOME_ANGLE);
+          manualCleaningRequired = true;
+          preferences.putBool("manualReq", true);
+          cleaningStatus = "MANUAL_CLEANING_REQUIRED";
+          blockageDetected = true;
+          Serial.println("Automatic cleaning failed twice. Manual cleaning required.");
+          publishManualAlert();
+          cleaningState = CLEAN_IDLE;
+          finishActiveCommand("FAILED", "Automatic cleaning failed. Manual cleaning required.");
+        }
+      }
+      break;
+
+    case CLEAN_COOLDOWN:
+      if (now - cleaningStateStartedMs >= COOLDOWN_MS) {
+        cleaningState = CLEAN_IDLE;
+        if (!manualCleaningRequired) cleaningStatus = "IDLE";
+      }
+      break;
+
+    case SERVO_TEST_TO_WORK:
+      if (now - cleaningStateStartedMs >= SERVO_MOVE_MS) {
+        setServoAngle(SERVO_HOME_ANGLE);
+        cleaningState = SERVO_TEST_HOME;
+        cleaningStateStartedMs = now;
+      }
+      break;
+
+    case SERVO_TEST_HOME:
+      if (now - cleaningStateStartedMs >= SERVO_MOVE_MS) {
+        cleaningStatus = "IDLE";
+        cleaningState = CLEAN_IDLE;
+        finishActiveCommand("COMPLETED", "Servo test completed.");
+      }
+      break;
+
+    case BRUSH_TEST_RUNNING:
+      if (now - cleaningStateStartedMs >= BRUSH_TEST_RUN_MS) {
+        stopBOMotor();
+        cleaningStatus = "IDLE";
+        cleaningState = CLEAN_IDLE;
+        finishActiveCommand("COMPLETED", "Brush motor test completed.");
+      }
+      break;
