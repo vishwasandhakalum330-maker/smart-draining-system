@@ -1,0 +1,233 @@
+}
+
+
+void monitorBlockage() {
+  const unsigned long now = millis();
+  const bool bothFloatsActive = lowerWaterLevel && upperWaterLevel;
+  blockageDetected = bothFloatsActive || manualCleaningRequired;
+
+  
+  if (!lowerWaterLevel || !upperWaterLevel) {
+    blockageLatched = false;
+    blockageTimerStarted = false;
+  }
+
+  if (!automaticMode || manualCleaningRequired ||
+      cleaningState != CLEAN_IDLE || blockageLatched) {
+    if (!bothFloatsActive) blockageTimerStarted = false;
+    return;
+  }
+
+  if (bothFloatsActive) {
+    if (!blockageTimerStarted) {
+      blockageTimerStarted = true;
+      blockageStartMs = now;
+      Serial.println("Both floats active. Confirming high-water condition...");
+    }
+
+    if (now - blockageStartMs >= BLOCKAGE_CONFIRM_MS) {
+      blockageTimerStarted = false;
+      blockageLatched = true;
+      blockageDetected = true;
+      startAutomaticCleaning();
+    }
+  } else {
+    blockageTimerStarted = false;
+  }
+}
+
+
+void processFirebaseCommand(const String &json) {
+  if (json.isEmpty() || json == "null") return;
+
+  DynamicJsonDocument doc(1536);
+  if (deserializeJson(doc, json)) return;
+
+  String commandId = doc["commandId"] | "";
+  String action = doc["action"] | "";
+  String status = doc["status"] | "";
+
+  if (commandId.length() == 0 || action.length() == 0 || status != "PENDING") return;
+  if (commandId == lastProcessedCommandId) return;
+
+  
+  lastProcessedCommandId = commandId;
+  preferences.putString("lastCmdId", lastProcessedCommandId);
+  activeCommandId = commandId;
+  updateCommandStatus("RUNNING", "ESP32 accepted command.");
+
+  Serial.printf("Firebase command: %s\n", action.c_str());
+
+  if (action == "SET_AUTO") {
+    automaticMode = doc["enabled"] | false;
+    preferences.putBool("autoMode", automaticMode);
+    blockageTimerStarted = false;
+    finishActiveCommand("COMPLETED", automaticMode ? "Automatic mode enabled." : "Automatic mode disabled.");
+  } else if (action == "SERVO_TEST") {
+    startServoTest();
+  } else if (action == "BRUSH_TEST") {
+    startBrushTest();
+  } else if (action == "CLEAN_NOW") {
+    startManualCleaning();
+  } else if (action == "STOP") {
+    stopAllCleaning();
+    finishActiveCommand("COMPLETED", "BO motor stopped; cleaning sequence cancelled.");
+  } else if (action == "ACK_MANUAL_CLEANED") {
+    readSensors();
+    if (!upperWaterLevel) {
+      manualCleaningRequired = false;
+      preferences.putBool("manualReq", false);
+      blockageDetected = false;
+      blockageLatched = false;
+      cleaningStatus = "MANUAL_CLEANING_ACKNOWLEDGED";
+      clearManualAlert();
+      finishActiveCommand("COMPLETED", "Manual cleaning acknowledged; upper float is normal.");
+    } else {
+      finishActiveCommand("REJECTED", "Upper float is still active. Inspect the drain and wait for level to return to normal.");
+    }
+  } else {
+    finishActiveCommand("REJECTED", "Unknown command.");
+  }
+}
+
+void pollFirebaseCommands() {
+  if (!ensureFirebaseAuth()) return;
+  const unsigned long now = millis();
+  if (now - lastCommandPollMs < 1200) return;
+  lastCommandPollMs = now;
+
+  String response;
+  if (firebaseRequest(String(DEVICE_PATH) + "/commands/latest", "GET", "", response)) {
+    processFirebaseCommand(response);
+  }
+}
+
+
+void beginConfiguredWiFiNetwork() {
+  WiFi.disconnect(false, false);
+  if (wifiNetworkIndex == 0) {
+    Serial.printf("Connecting to Wi-Fi network 1: %s\n", WIFI_SSID_1);
+    WiFi.begin(WIFI_SSID_1, WIFI_PASSWORD_1);
+  } else {
+    Serial.printf("Connecting to Wi-Fi network 2: %s\n", WIFI_SSID_2);
+    WiFi.begin(WIFI_SSID_2, WIFI_PASSWORD_2);
+  }
+  wifiConnectStartedMs = millis();
+  lastWifiAttemptMs = wifiConnectStartedMs;
+  wifiConnectInProgress = true;
+}
+
+void maintainWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnectInProgress = false;
+    return;
+  }
+
+  firebaseReady = false;
+  const unsigned long now = millis();
+  const bool timedOut = wifiConnectInProgress && (now - wifiConnectStartedMs >= 12000);
+  const bool needsInitialAttempt = !wifiConnectInProgress && (now - lastWifiAttemptMs >= 10000);
+
+  if (timedOut || needsInitialAttempt) {
+    
+    wifiNetworkIndex = (wifiNetworkIndex + 1) % 2;
+    Serial.println("Wi-Fi unavailable. Trying the other configured network...");
+    beginConfiguredWiFiNetwork();
+  }
+}
+
+
+void printStatus() {
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint < 2000) return;
+  lastPrint = millis();
+
+  Serial.println();
+  Serial.println("===== DRAINAGE MONITOR =====");
+  Serial.printf("Lower float: %s\n", lowerWaterLevel ? "ACTIVE" : "INACTIVE");
+  Serial.printf("Upper float: %s\n", upperWaterLevel ? "HIGH WATER" : "NORMAL");
+  Serial.printf("Rain: %s\n", rainDetected ? "DETECTED" : "NO RAIN");
+  Serial.printf("Flow rate: %.2f L/min (monitor only)\n", flowRateLpm);
+  Serial.printf("Total water: %.3f L\n", totalWaterLitres);
+  Serial.printf("Total pulses: %lu\n", (unsigned long)totalPulses);
+  Serial.printf("Automatic mode: %s\n", automaticMode ? "ENABLED" : "DISABLED");
+  Serial.printf("Blockage detected: %s\n", blockageDetected ? "YES" : "NO");
+  Serial.printf("Cleaning attempts: %u / %u\n", cleaningAttempts, MAX_AUTO_ATTEMPTS);
+  Serial.printf("Cleaning status: %s\n", cleaningStatus.c_str());
+  Serial.printf("Manual cleaning required: %s\n", manualCleaningRequired ? "YES" : "NO");
+  Serial.printf("Firebase: %s\n", firebaseReady ? "CONNECTED" : "NOT CONNECTED");
+  Serial.println("============================");
+}
+
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  preferences.begin("drainage", false);
+  automaticMode = preferences.getBool("autoMode", false);
+  manualCleaningRequired = preferences.getBool("manualReq", false);
+  blockageLatched = manualCleaningRequired;
+  if (manualCleaningRequired) cleaningStatus = "MANUAL_CLEANING_REQUIRED";
+  lastProcessedCommandId = preferences.getString("lastCmdId", "");
+
+  pinMode(LOWER_FLOAT_PIN, INPUT_PULLUP);
+  pinMode(UPPER_FLOAT_PIN, INPUT_PULLUP);
+  pinMode(RAIN_PIN, INPUT);
+  pinMode(FLOW_PIN, INPUT); 
+
+  pinMode(MOTOR_IN1, OUTPUT);
+  pinMode(MOTOR_IN2, OUTPUT);
+  stopBOMotor();
+
+  cleaningServo.setPeriodHertz(50);
+  cleaningServo.attach(SERVO_PIN, 1000, 2000);
+  setServoAngle(SERVO_HOME_ANGLE);
+
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulseISR, FALLING);
+
+  readSensors();
+  lastFlowSampleMs = millis();
+
+  Serial.println();
+  Serial.println("DRAINAGEGUARD ESP32 CONTROLLER");
+  Serial.println("Blockage condition: BOTH floats active for 5 seconds.");
+  Serial.println("YF-S201 flow is telemetry only; not used for blockage detection.");
+  Serial.printf("Automatic mode restored: %s\n", automaticMode ? "ON" : "OFF");
+
+  WiFi.mode(WIFI_STA);
+  wifiNetworkIndex = 0; 
+  beginConfiguredWiFiNetwork();
+}
+
+
+void loop() {
+  readSensors();
+  updateFlowMeasurement();
+  updateCleaningStateMachine();
+  monitorBlockage();
+
+  maintainWiFi();
+
+
+  const bool actuatorMoving =
+      boMotorRunning ||
+      cleaningState == CLEAN_SERVO_TO_WORK ||
+      cleaningState == CLEAN_SERVO_HOME ||
+      cleaningState == SERVO_TEST_TO_WORK ||
+      cleaningState == SERVO_TEST_HOME;
+
+  if (WiFi.status() == WL_CONNECTED && !actuatorMoving) {
+    ensureFirebaseAuth();
+    pollFirebaseCommands();
+
+    if (firebaseReady && !blockageTimerStarted &&
+        millis() - lastTelemetryMs >= 2500) {
+      lastTelemetryMs = millis();
+      publishTelemetry();
+    }
+  }
+
+  printStatus();
+  delay(5);
+}
